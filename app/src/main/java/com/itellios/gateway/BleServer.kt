@@ -45,15 +45,15 @@ class BleServer(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
-        val manager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter: BluetoothAdapter = manager?.adapter ?: return false
+                val manager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
+        val adapter: BluetoothAdapter = manager.adapter ?: return false
         if (!adapter.isEnabled) {
             onLog?.invoke("بلوتوث خاموش است")
             return false
         }
         if (gattServer != null) return true
 
-        val server = adapter.openGattServer(appContext, callback) ?: return false
+                val server = manager.openGattServer(appContext, callback) ?: return false
         val service = BluetoothGattService(Proto.SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
         val rx = BluetoothGattCharacteristic(
