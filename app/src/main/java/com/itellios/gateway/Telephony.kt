@@ -244,7 +244,8 @@ class Telephony(private val ctx: Context) {
     private fun subIdForSlot(slot: Int): Int? {
         return try {
             val list = subs?.activeSubscriptionInfoList ?: return null
-            list.firstOrNull { it.slotIndex == slot }?.subscriptionId
+                        list.firstOrNull { it.simSlotIndex == slot }?.subscriptionId
+
         } catch (_: Exception) {
             null
         }
@@ -440,7 +441,7 @@ class Telephony(private val ctx: Context) {
             for (info in list) {
                 arr.put(
                     JSONObject()
-                        .put("slotIndex", info.slotIndex)
+                                                .put("slotIndex", info.simSlotIndex)
                         .put("displayName", info.displayName?.toString() ?: "")
                         .put("carrierName", info.carrierName?.toString() ?: "")
                         .put("number", if (has(Manifest.permission.READ_PHONE_NUMBERS)) (info.number ?: "") else "")
