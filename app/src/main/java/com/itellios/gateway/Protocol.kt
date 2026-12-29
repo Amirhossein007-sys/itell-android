@@ -8,6 +8,8 @@ object Proto {
     val CHAR_RX_UUID: UUID = UUID.fromString("7e1a0002-5b8f-4c2a-9d3e-2f6a1b0c9d01") // gateway -> iPhone (notify)
     val CHAR_TX_UUID: UUID = UUID.fromString("7e1a0003-5b8f-4c2a-9d3e-2f6a1b0c9d01") // iPhone -> gateway (write)
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    /** 16-bit UUID used only to carry the short gateway name in the scan response. */
+    val NAME_SPACE_UUID: UUID = UUID.fromString("0000ffb0-0000-1000-8000-00805f9b34fb")
 
     const val HKDF_INFO = "itell-link-v1"
     const val FRAME_JSON = 0x01

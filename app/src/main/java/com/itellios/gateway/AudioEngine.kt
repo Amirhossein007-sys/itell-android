@@ -27,11 +27,25 @@ interface AudioEngine {
     fun stop()
 }
 
-class InAppAudioEngine : AudioEngine {
+class InAppAudioEngine(private val appContext: Context) : AudioEngine {
     override val label = "in-app"
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
     @Volatile private var running = false
+    private var speakerWasOn = false
+    private var micMode = false
+
+    companion object {
+        /** Optional Qualcomm/MTK hook that mixes a voice-communication track into the call uplink. */
+        fun enableIncallMusic(ctx: Context) {
+            try {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                val m = android.media.AudioManager::class.java.getMethod("setParameters", String::class.java)
+                m.invoke(am, "incall_music_enabled=true")
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     override fun start(onDownlink: (ByteArray) -> Unit, onStatus: (Boolean, String) -> Unit): Boolean {
@@ -39,16 +53,20 @@ class InAppAudioEngine : AudioEngine {
             val minBuf = AudioRecord.getMinBufferSize(
                 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             )
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_DOWNLINK,
-                16000,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, 3200)
-            )
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            // 1) Direct call-downlink capture (works on a few ROMs / with privileged perms only)
+            var rec = newRecord(MediaRecorder.AudioSource.VOICE_DOWNLINK, maxOf(minBuf, 3200))
+            micMode = false
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 rec.release()
-                onStatus(false, "ضبط صدای تماس بدون روت در این گوشی مجاز نیست")
+                // 2) Speakerphone mode: the call is routed to the loudspeaker and the microphone
+                //    captures both parties. Not studio quality, but the only no-root option.
+                rec = newRecord(MediaRecorder.AudioSource.MIC, maxOf(minBuf, 3200))
+                micMode = true
+            }
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                onStatus(false, "ضبط صدا در این گوشی مجاز نیست")
                 return false
             }
             val trk = AudioTrack.Builder()
@@ -68,6 +86,14 @@ class InAppAudioEngine : AudioEngine {
                 .setBufferSizeInBytes(3200)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
+            if (micMode) {
+                enableIncallMusic(appContext)
+                try {
+                    speakerWasOn = am.isSpeakerphoneOn
+                    am.setSpeakerphoneOn(true)
+                } catch (_: Throwable) {
+                }
+            }
             rec.startRecording()
             trk.play()
             record = rec
@@ -87,13 +113,26 @@ class InAppAudioEngine : AudioEngine {
                 isDaemon = true
                 start()
             }
-            onStatus(true, "صدای تماس از طریق خود برنامه منتقل می‌شود")
+            onStatus(
+                true,
+                if (micMode) "حالت بلندگو: صدای مکالمه از بلندگوی گوشی ضبط می‌شود (بدون روت)"
+                else "صدای تماس مستقیماً ضبط می‌شود"
+            )
             true
         } catch (e: Exception) {
             onStatus(false, "ضبط صدای تماس در این گوشی مجاز نیست (${e.javaClass.simpleName})")
             false
         }
     }
+
+    private fun newRecord(source: Int, bufBytes: Int): AudioRecord =
+        AudioRecord(
+            source,
+            16000,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufBytes
+        )
 
     override fun writeUplink(pcm16k: ByteArray) {
         try {
@@ -104,6 +143,13 @@ class InAppAudioEngine : AudioEngine {
 
     override fun stop() {
         running = false
+        if (micMode) {
+            try {
+                val am = appContext.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                if (!speakerWasOn) am.setSpeakerphoneOn(false)
+            } catch (_: Throwable) {
+            }
+        }
         try {
             record?.stop()
         } catch (_: Exception) {
@@ -193,11 +239,9 @@ class RootAudioEngine(private val appContext: Context) : AudioEngine {
             val input = DataInputStream(sock.getInputStream())
             Thread {
                 try {
-                    val len = ByteArray(4)
                     while (running) {
-                        input.readFully(len)
-                        val n = (len[0].toInt() and 0xFF) or ((len[1].toInt() and 0xFF) shl 8) or
-                            ((len[2].toInt() and 0xFF) shl 16) or ((len[3].toInt() and 0xFF) shl 24)
+                        // ShellAudio writes frames with DataOutputStream.writeInt (big-endian).
+                        val n = input.readInt()
                         if (n <= 0 || n > 64000) break
                         val buf = ByteArray(n)
                         input.readFully(buf)
@@ -242,6 +286,106 @@ class RootAudioEngine(private val appContext: Context) : AudioEngine {
         socket = null
         out = null
         process = null
+    }
+}
+
+/**
+ * Same helper as [RootAudioEngine], but the ShellAudio process is launched by the
+ * iPhone over ADB (Wireless debugging) instead of `su`. The shell uid (2000) holds
+ * CAPTURE_AUDIO_OUTPUT, so call audio works without root once ADB is paired.
+ */
+class AdbAgentAudioEngine(
+    private val appContext: Context,
+    private val requestAgent: (Int) -> Unit
+) : AudioEngine {
+    override val label = "adb-shell"
+    private var socket: Socket? = null
+    private var out: DataOutputStream? = null
+    @Volatile private var running = false
+
+    override fun start(onDownlink: (ByteArray) -> Unit, onStatus: (Boolean, String) -> Unit): Boolean {
+        val port = try {
+            ServerSocket(0).use { it.localPort }
+        } catch (e: Exception) {
+            onStatus(false, "پیدا کردن پورت محلی ناموفق بود")
+            return false
+        }
+        running = true
+        Thread {
+            try {
+                requestAgent(port)
+                var sock: Socket? = null
+                for (i in 0 until 100) {
+                    if (!running) break
+                    try {
+                        val s = Socket()
+                        s.connect(InetSocketAddress("127.0.0.1", port), 250)
+                        sock = s
+                        break
+                    } catch (_: Exception) {
+                        try {
+                            Thread.sleep(150)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                if (sock == null) {
+                    if (running) onStatus(false, "عامل صدای ADB اجرا نشد؛ اتصال Wireless Debugging را بررسی کنید")
+                    return@Thread
+                }
+                sock.tcpNoDelay = true
+                socket = sock
+                out = DataOutputStream(sock.getOutputStream())
+                val input = DataInputStream(sock.getInputStream())
+                Thread {
+                    try {
+                        while (running) {
+                            // ShellAudio writes frames with DataOutputStream.writeInt (big-endian).
+                            val n = input.readInt()
+                            if (n <= 0 || n > 64000) break
+                            val buf = ByteArray(n)
+                            input.readFully(buf)
+                            onDownlink(buf)
+                        }
+                    } catch (_: Exception) {
+                    }
+                    if (running) onStatus(false, "مسیر صدای ADB قطع شد")
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+                onStatus(true, "صدای تماس از مسیر Wireless Debugging (ADB) منتقل می‌شود")
+            } catch (e: Exception) {
+                if (running) onStatus(false, "اجرای مسیر ADB ناموفق بود: ${e.message}")
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        return true
+    }
+
+    override fun writeUplink(pcm16k: ByteArray) {
+        val o = out ?: return
+        try {
+            synchronized(this) {
+                o.writeInt(pcm16k.size)
+                o.write(pcm16k)
+                o.flush()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun stop() {
+        running = false
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        socket = null
+        out = null
     }
 }
 

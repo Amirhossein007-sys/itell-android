@@ -38,7 +38,8 @@
 
     <application
         android:allowBackup="false"
-        android:icon="@android:drawable/ic_menu_call"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="iTell Gateway"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"

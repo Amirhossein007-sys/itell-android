@@ -3,6 +3,7 @@ package com.itellios.gateway
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +17,7 @@ import java.security.KeyPair
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.ArrayDeque
 
 /**
  * Orchestrates the BLE link, the LAN audio server, telephony events and the audio relay.
@@ -42,17 +44,24 @@ object Gateway {
 
     @Volatile var running = false
     @Volatile var bleConnected = false
+    @Volatile var advertising = false
+    @Volatile var secureLink = false
     @Volatile var wsConnected = false
     @Volatile var audioActive = false
     @Volatile var audioMode = ""
     @Volatile var audioMessage = ""
     @Volatile var shellReady = false
+    @Volatile var adbShellReady = false
     @Volatile var lastLog = ""
     @Volatile var deviceName = ""
     @Volatile var deviceId = ""
     @Volatile var pskB64 = ""
     @Volatile var simSlot = -1
     @Volatile var lastError = ""
+
+    /** Last 60 log lines (newest last), shown in the app for field debugging. */
+    private val logLines = ArrayDeque<String>()
+    val logs: List<String> get() = synchronized(logLines) { logLines.toList() }
 
     private var psk: ByteArray = ByteArray(0)
     private lateinit var ble: BleServer
@@ -108,22 +117,46 @@ object Gateway {
     }
 
     fun localIps(): List<String> {
-        val out = ArrayList<String>()
+        val lan = ArrayList<String>()
+        val others = ArrayList<String>()
         try {
             for (nif in NetworkInterface.getNetworkInterfaces()) {
+                val name = nif.name ?: ""
                 if (!nif.isUp || nif.isLoopback) continue
+                // VPN tunnels and mobile-data interfaces are never reachable from the iPhone.
+                if (name.startsWith("tun") || name.startsWith("tap") || name.startsWith("rmnet") ||
+                    name.startsWith("ccmni") || name.startsWith("dummy")
+                ) continue
                 for (addr in nif.inetAddresses) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val host = addr.hostAddress ?: continue
-                        if (!host.startsWith("127.") && !out.contains(host)) out.add(host)
+                        if (host.startsWith("127.")) continue
+                        if (isPrivateLan(host)) {
+                            if (!lan.contains(host)) lan.add(host)
+                        } else if (!others.contains(host)) {
+                            others.add(host)
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        // The hotspot gateway address is the most likely path, try it first.
-        out.sortBy { if (it.startsWith("192.168.43.")) 0 else 1 }
-        return out
+        // Hotspot gateway address first (most likely path), then Wi-Fi, then the rest.
+        lan.sortBy { ipSortKey(it) }
+        return if (lan.isNotEmpty()) lan else others.take(2)
+    }
+
+    private fun isPrivateLan(host: String): Boolean {
+        return host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.") ||
+            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
+    }
+
+    private fun ipSortKey(host: String): Int = when {
+        host.startsWith("192.168.43.") -> 0 // legacy Android hotspot
+        host.startsWith("192.168.") -> 1
+        host.startsWith("172.") -> 2
+        host.startsWith("10.") -> 3
+        else -> 4
     }
 
     // ---- Lifecycle ----
@@ -139,6 +172,12 @@ object Gateway {
         ble.onFrame = { frame -> onBleFrame(frame) }
         ble.onConnectionChanged = { connected -> main.post { onBleConnection(connected) } }
         ble.onLog = { msg -> log(msg) }
+        ble.onAdvertisingChanged = { on ->
+            main.post {
+                advertising = on
+                notifyUi()
+            }
+        }
         lan = LanAudioServer(Proto.LAN_PORT)
         lan.onText = { text -> onLanText(text) }
         lan.onBinary = { data -> onLanBinary(data) }
@@ -153,12 +192,13 @@ object Gateway {
         telephony.simSlot = simSlot
         telephony.listener = telephonyListener
         telephony.register()
+        log("شروع سرویس (${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE})")
         val bleOk = ble.start()
         if (!bleOk) lastError = "بلوتوث در دسترس نیست؛ دسترسی‌ها و روشن بودن بلوتوث را بررسی کنید"
         lan.start()
         log(
             if (useRoot) "روت در دسترس است — مسیر صدای مکالمه فعال می‌شود"
-            else "روت در دسترس نیست — تماس/پیامک کار می‌کند، ولی صدای مکالمه روی آیفون بدون روت معمولاً ممکن نیست"
+            else "روت در دسترس نیست — تماس/پیامک کار می‌کند، صدای مکالمه در حالت آزمایشی (بلندگو) تلاش می‌شود"
         )
         notifyUi()
     }
@@ -183,14 +223,25 @@ object Gateway {
         } catch (_: Exception) {
         }
         bleConnected = false
+        advertising = false
         wsConnected = false
         resetSession()
+        log("سرویس متوقف شد")
         notifyUi()
+    }
+
+    /** Stops the foreground service (which calls [stop]) — used by the app's Stop button. */
+    fun stopFromUi(context: Context) {
+        try {
+            context.stopService(Intent(context, GatewayService::class.java))
+        } catch (_: Exception) {
+        }
     }
 
     private fun resetSession() {
         sessionKey = null
         handshakeDone = false
+        secureLink = false
         localPriv = null
         localNonce = ByteArray(0)
         iosNonce = null
@@ -199,7 +250,14 @@ object Gateway {
     private fun onBleConnection(connected: Boolean) {
         bleConnected = connected
         resetSession()
-        if (!connected && audioActive) stopRelay("اتصال بلوتوث قطع شد", notifyLan = true)
+        if (!connected) {
+            adbShellReady = false
+            try {
+                ble.clearQueue()
+            } catch (_: Exception) {
+            }
+            if (audioActive) stopRelay("اتصال بلوتوث قطع شد", notifyLan = true)
+        }
         notifyUi()
     }
 
@@ -209,11 +267,26 @@ object Gateway {
         if (frame.isEmpty()) return
         val key = sessionKey
         if (handshakeDone && key != null) {
+            // A plain-text "hello" after the handshake means the iPhone restarted its session
+            // (e.g. its notification subscription completed late). Re-run the handshake instead
+            // of trying to decrypt it and silently dropping it.
+            if ((frame[0].toInt() and 0xFF) == '{'.code) {
+                val peek = String(frame, Charsets.UTF_8)
+                if (peek.contains("\"hello\"")) {
+                    log("BLE: درخواست هندشیک مجدد از آیفون")
+                    resetSession()
+                    handleJson(peek)
+                    return
+                }
+            }
             val type = frame[0].toInt() and 0xFF
             if (frame.size <= 1 + 12 + 16) return
             val iv = frame.copyOfRange(1, 13)
             val body = frame.copyOfRange(13, frame.size)
-            val plain = Crypto.aesGcmDecrypt(key, iv, body) ?: return
+            val plain = Crypto.aesGcmDecrypt(key, iv, body) ?: run {
+                log("BLE: یک پیام رمزنگاری‌شده قابل باز شدن نبود")
+                return
+            }
             when (type) {
                 Proto.FRAME_JSON -> handleJson(String(plain, Charsets.UTF_8))
                 Proto.FRAME_BLE_AUDIO -> onBleAudio(plain)
@@ -276,6 +349,15 @@ object Gateway {
             }
             "audio_stop" -> stopRelay("انتقال صدا متوقف شد")
             "sms" -> handleSendSms(obj)
+            "adb_ready" -> {
+                val s = obj.optBoolean("shell", true)
+                if (s != adbShellReady) {
+                    adbShellReady = s
+                    log(if (s) "حالت Wireless Debugging (ADB) فعال شد" else "حالت Wireless Debugging (ADB) غیرفعال شد")
+                }
+                sendGatewayInfo()
+                notifyUi()
+            }
             "set_sim_slot" -> {
                 simSlot = obj.optInt("simSlot", -1)
                 telephony.simSlot = simSlot
@@ -327,10 +409,11 @@ object Gateway {
 
             sessionKey = key
             handshakeDone = true
+            secureLink = true
             localPriv = kp
             localNonce = myNonce
             iosNonce = peerNonce
-            log("هندشیک امن برقرار شد")
+            log("هندشیک امن با آیفون برقرار شد")
             sendGatewayInfo()
             notifyUi()
         } catch (e: Exception) {
@@ -395,7 +478,8 @@ object Gateway {
             .put("lanPort", Proto.LAN_PORT)
             .put("simSlot", simSlot)
             .put("sims", telephony.simsJson())
-            .put("shellReady", shellReady)
+            .put("shellReady", shellReady || adbShellReady)
+            .put("adbShell", adbShellReady)
         sendJson(o)
     }
 
@@ -519,11 +603,20 @@ object Gateway {
         relayMode = mode
         downBuf.reset()
         upBuf.reset()
-        val eng: AudioEngine = if (useRoot) RootAudioEngine(app) else InAppAudioEngine()
+        val eng: AudioEngine = when {
+            useRoot -> RootAudioEngine(app)
+            adbShellReady -> AdbAgentAudioEngine(app) { port -> requestAdbAgent(port) }
+            else -> InAppAudioEngine(app)
+        }
         engine = eng
+        var engineMessage: String? = null
         val ok = eng.start({ pcm -> onDownlinkPcm(pcm) }, { ok2, msg ->
+            if (ok2) {
+                engineMessage = msg
+                return@start
+            }
             main.post {
-                if (!ok2) {
+                if (engine === eng) {
                     audioActive = false
                     audioMode = ""
                     audioMessage = msg
@@ -541,12 +634,19 @@ object Gateway {
             notifyUi()
             return
         }
+        val transport = if (mode == "lan") "Wi-Fi/هات‌اسپات" else "بلوتوث"
         audioActive = true
         audioMode = mode
-        audioMessage = if (mode == "lan") "مکالمه HD از طریق Wi-Fi/هات‌اسپات فعال شد"
-        else "مکالمه از طریق بلوتوث فعال شد"
+        audioMessage = engineMessage?.let { "$it — مسیر: $transport" }
+            ?: "مکالمه از طریق $transport فعال شد"
+        log("صدا: $audioMessage")
         sendAudioRelay()
         notifyUi()
+    }
+
+    private fun requestAdbAgent(port: Int) {
+        log("درخواست اجرای عامل صدا از طریق ADB (پورت $port)")
+        sendJson(JSONObject().put("type", "adb_launch_agent").put("port", port))
     }
 
     @Synchronized
@@ -558,6 +658,10 @@ object Gateway {
         audioActive = false
         audioMode = ""
         audioMessage = message
+        try {
+            ble.clearQueue()
+        } catch (_: Exception) {
+        }
         try {
             sendAudioRelay()
         } catch (_: Exception) {
@@ -691,6 +795,11 @@ object Gateway {
 
     private fun log(msg: String) {
         lastLog = msg
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        synchronized(logLines) {
+            logLines.addLast("[$stamp] $msg")
+            while (logLines.size > 60) logLines.removeFirst()
+        }
         main.post { notifyUi() }
     }
 
