@@ -360,7 +360,7 @@ class MainActivity : Activity(), Gateway.Listener {
         val scroll = ScrollView(this).apply {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setBackgroundColor(cBg)
-            fillViewport = true
+            isFillViewport = true
             isVerticalScrollBarEnabled = false
             addView(root)
         }

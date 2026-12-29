@@ -78,7 +78,7 @@ class BleServer(context: Context) {
                 awaitingAck = false
             }
             drain()
-            main.postDelayed(this, tickMs)
+            main.postDelayed(this, tickMs())
         }
     }
 
