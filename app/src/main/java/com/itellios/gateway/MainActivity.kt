@@ -10,11 +10,17 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
@@ -28,6 +34,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +49,9 @@ import com.google.zxing.qrcode.QRCodeWriter
 /**
  * Gateway control screen. Everything is built in code (no layout resources) so the
  * project stays a handful of files that are easy to upload.
+ *
+ * Visual language: glassmorphism — cool blue/white aurora backdrop, frosted translucent
+ * panels with light borders and a glossy sheen, gradient pill buttons, soft blue shadows.
  *
  * UI/UX notes:
  *  - Edge-to-edge aware (Android 15 forces it): content is padded with real system-bar insets.
@@ -77,20 +87,40 @@ class MainActivity : Activity(), Gateway.Listener {
 
     private fun col(light: String, dark: String): Int = Color.parseColor(if (night) dark else light)
 
-    private val cBg: Int get() = col("#F2F5F7", "#0E1418")
-    private val cCard: Int get() = col("#FFFFFF", "#17212A")
-    private val cSoft: Int get() = col("#E6EEF2", "#24313D")
-    private val cField: Int get() = col("#F6F8FA", "#101820")
-    private val cBorder: Int get() = col("#D9E2E8", "#2B3A48")
-    private val cText: Int get() = col("#1B2430", "#E8EEF2")
-    private val cMuted: Int get() = col("#5B6B7F", "#9AAABB")
-    private val cAccent: Int get() = col("#0F766E", "#2DD4BF")
-    private val cPrimaryFill: Int get() = col("#0F766E", "#0D9488")
-    private val cDangerFill: Int get() = Color.parseColor("#DC2626")
-    private val cGreen: Int get() = col("#16A34A", "#4ADE80")
+    // aurora backdrop
+    private val cBgTop: Int get() = col("#EEF5FF", "#070F22")
+    private val cBgMid: Int get() = col("#DCE9FF", "#0C1A38")
+    private val cBgBot: Int get() = col("#F5F9FF", "#091124")
+    private val cBlobA: Int get() = col("#7DB9FF", "#2563EB")
+    private val cBlobB: Int get() = col("#A5B4FC", "#0EA5E9")
+    private val cBlobC: Int get() = col("#A5F3FC", "#4F46E5")
+    private val cBlobD: Int get() = col("#C7D2FE", "#0891B2")
+
+    // frosted glass
+    private val cGlassTop: Int get() = col("#E6FFFFFF", "#26FFFFFF")
+    private val cGlassBot: Int get() = col("#99FFFFFF", "#0DFFFFFF")
+    private val cGlassBorder: Int get() = col("#CCFFFFFF", "#33FFFFFF")
+    private val cField: Int get() = col("#99FFFFFF", "#14FFFFFF")
+    private val cSoft: Int get() = col("#B3FFFFFF", "#1FFFFFFF")
+    private val cBorder: Int get() = col("#BFFFFFFF", "#2EFFFFFF")
+
+    // ink
+    private val cText: Int get() = col("#0B1B3A", "#EAF2FF")
+    private val cMuted: Int get() = col("#56688C", "#9DB1D4")
+    private val cAccent: Int get() = col("#2563EB", "#7CC4FF")
+    private val cAccent2: Int get() = col("#0EA5E9", "#38BDF8")
+    private val cGreen: Int get() = col("#059669", "#34D399")
     private val cAmber: Int get() = col("#D97706", "#FBBF24")
-    private val cRed: Int get() = col("#DC2626", "#F87171")
+    private val cRed: Int get() = col("#E11D48", "#FB7185")
     private val cBlue: Int get() = col("#2563EB", "#60A5FA")
+
+    // gradients
+    private val cPrimary1: Int get() = Color.parseColor("#60A5FA")
+    private val cPrimary2: Int get() = Color.parseColor("#3B82F6")
+    private val cPrimary3: Int get() = Color.parseColor("#1D4ED8")
+    private val cDanger1: Int get() = Color.parseColor("#FB7185")
+    private val cDanger2: Int get() = Color.parseColor("#E11D48")
+    private val cDanger3: Int get() = Color.parseColor("#BE123C")
 
     private fun requiredPermissions(): Array<String> {
         val list = ArrayList<String>()
@@ -124,7 +154,11 @@ class MainActivity : Activity(), Gateway.Listener {
         window.statusBarColor = Color.TRANSPARENT
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
-        window.setBackgroundDrawable(ColorDrawable(cBg))
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        window.setBackgroundDrawable(ColorDrawable(cBgMid))
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = !night
         controller.isAppearanceLightNavigationBars = !night
@@ -147,9 +181,24 @@ class MainActivity : Activity(), Gateway.Listener {
         runOnUiThread { refresh() }
     }
 
-    // ---- helpers ----
+    // ---- drawing helpers ----
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun tint(color: Int, alpha: Float): Int = Color.argb(
+        (255 * alpha).toInt().coerceIn(0, 255),
+        Color.red(color),
+        Color.green(color),
+        Color.blue(color)
+    )
+
+    private fun blend(over: Int, alpha: Float, under: Int): Int {
+        val a = alpha.coerceIn(0f, 1f)
+        val r = (Color.red(over) * a + Color.red(under) * (1f - a)).toInt().coerceIn(0, 255)
+        val g = (Color.green(over) * a + Color.green(under) * (1f - a)).toInt().coerceIn(0, 255)
+        val b = (Color.blue(over) * a + Color.blue(under) * (1f - a)).toInt().coerceIn(0, 255)
+        return Color.argb(Color.alpha(under), r, g, b)
+    }
 
     private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable {
         val d = GradientDrawable()
@@ -157,6 +206,68 @@ class MainActivity : Activity(), Gateway.Listener {
         d.cornerRadius = dp(radiusDp).toFloat()
         if (strokeColor != 0 && strokeDp > 0) d.setStroke(dp(strokeDp), strokeColor)
         return d
+    }
+
+    /** Frosted panel: translucent white gradient + light border + glossy top sheen. */
+    private fun glassPanelBg(radiusDp: Int, tintColor: Int = 0, tintStrength: Float = 0.18f): Drawable {
+        val top = if (tintColor != 0) blend(tintColor, tintStrength, cGlassTop) else cGlassTop
+        val bottom = if (tintColor != 0) blend(tintColor, tintStrength * 0.55f, cGlassBot) else cGlassBot
+        val border = if (tintColor != 0) blend(tintColor, 0.35f, cGlassBorder) else cGlassBorder
+        val r = dp(radiusDp).toFloat()
+        val base = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(top, bottom)).apply {
+            cornerRadius = r
+            setStroke(dp(1), border)
+        }
+        val gloss = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                if (night) 0x1FFFFFFF else 0x59FFFFFF,
+                if (night) 0x0FFFFFFF else 0x1FFFFFFF,
+                0x00FFFFFF
+            )
+        ).apply { cornerRadius = r }
+        return LayerDrawable(arrayOf<Drawable>(base, gloss))
+    }
+
+    /** Glossy gradient pill (primary / danger actions). */
+    private fun gradientButtonBg(colors: IntArray, radiusDp: Int = 18): Drawable {
+        val r = dp(radiusDp).toFloat()
+        val base = GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply {
+            cornerRadius = r
+            setStroke(dp(1), tint(Color.WHITE, 0.45f))
+        }
+        val gloss = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(tint(Color.WHITE, 0.36f), tint(Color.WHITE, 0.10f), tint(Color.WHITE, 0f))
+        ).apply { cornerRadius = r }
+        val enabled = LayerDrawable(arrayOf<Drawable>(base, gloss))
+        val disabled = LayerDrawable(
+            arrayOf<Drawable>(rounded(col("#C7D6EE", "#243456"), radiusDp, cBorder, 1), gloss)
+        )
+        val content = StateListDrawable().apply {
+            addState(intArrayOf(-android.R.attr.state_enabled), disabled)
+            addState(intArrayOf(), enabled)
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(Color.argb(70, 255, 255, 255)),
+            content,
+            rounded(Color.WHITE, radiusDp)
+        )
+    }
+
+    private fun glassButtonBg(radiusDp: Int = 18): Drawable {
+        val content = StateListDrawable().apply {
+            addState(
+                intArrayOf(-android.R.attr.state_enabled),
+                rounded(col("#DCE6F5", "#16233D"), radiusDp, cBorder, 1)
+            )
+            addState(intArrayOf(), glassPanelBg(radiusDp))
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(tint(cAccent, 0.22f)),
+            content,
+            rounded(Color.WHITE, radiusDp)
+        )
     }
 
     private fun text(
@@ -174,55 +285,66 @@ class MainActivity : Activity(), Gateway.Listener {
         setLineSpacing(0f, 1.3f)
     }
 
-    private fun isDarkFill(color: Int): Boolean =
-        (Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114) / 1000 < 140
-
-    private fun rippleButtonBg(fill: Int, radiusDp: Int = 14): Drawable {
-        val content = StateListDrawable().apply {
-            addState(
-                intArrayOf(-android.R.attr.state_enabled),
-                rounded(col("#CBD5E1", "#33414F"), radiusDp)
-            )
-            addState(intArrayOf(), rounded(fill, radiusDp))
+    private fun primaryButtonBg(danger: Boolean, radiusDp: Int = 18): Drawable =
+        if (danger) {
+            gradientButtonBg(intArrayOf(cDanger1, cDanger2, cDanger3), radiusDp)
+        } else {
+            gradientButtonBg(intArrayOf(cPrimary1, cPrimary2, cPrimary3), radiusDp)
         }
-        val ripple = if (isDarkFill(fill)) Color.argb(64, 255, 255, 255) else Color.argb(46, 0, 0, 0)
-        return RippleDrawable(ColorStateList.valueOf(ripple), content, rounded(Color.WHITE, radiusDp))
+
+    private fun primaryButton(
+        label: String,
+        danger: Boolean = false,
+        heightDp: Int = 52,
+        textSp: Float = 15f,
+        onClick: () -> Unit
+    ): Button {
+        val b = Button(this)
+        b.text = label
+        b.isAllCaps = false
+        b.setTextColor(Color.WHITE)
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+        b.typeface = Typeface.DEFAULT_BOLD
+        b.minHeight = dp(heightDp)
+        b.minimumHeight = dp(heightDp)
+        b.setPadding(dp(14), dp(6), dp(14), dp(6))
+        b.stateListAnimator = null
+        b.background = primaryButtonBg(danger, 18)
+        b.setOnClickListener { onClick() }
+        return b
     }
 
-    private fun button(
+    private fun glassButton(
         label: String,
-        fill: Int,
-        fg: Int,
-        heightDp: Int = 48,
+        heightDp: Int = 46,
         textSp: Float = 14f,
         onClick: () -> Unit
     ): Button {
         val b = Button(this)
         b.text = label
         b.isAllCaps = false
-        b.setTextColor(fg)
+        b.setTextColor(cText)
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
         b.typeface = Typeface.DEFAULT_BOLD
         b.minHeight = dp(heightDp)
         b.minimumHeight = dp(heightDp)
         b.setPadding(dp(12), dp(6), dp(12), dp(6))
         b.stateListAnimator = null
-        b.background = rippleButtonBg(fill, 14)
+        b.background = glassButtonBg(18)
         b.setOnClickListener { onClick() }
         return b
     }
 
-    private fun tint(color: Int, alpha: Float): Int = Color.argb(
-        (255 * alpha).toInt().coerceIn(0, 255),
-        Color.red(color),
-        Color.green(color),
-        Color.blue(color)
-    )
-
     private fun card(vararg children: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(14), dp(14), dp(14))
-        background = rounded(cCard, 18, cBorder, 1)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+        background = glassPanelBg(26)
+        clipToOutline = true
+        elevation = dp(6).toFloat()
+        if (Build.VERSION.SDK_INT >= 28) {
+            outlineSpotShadowColor = tint(cAccent, 0.30f)
+            outlineAmbientShadowColor = tint(cAccent, 0.14f)
+        }
         for (c in children) {
             addView(c)
         }
@@ -231,49 +353,122 @@ class MainActivity : Activity(), Gateway.Listener {
     private fun lpMatch(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
 
+    private fun fieldBox(vararg children: View): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(cField, 18, cBorder, 1)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        for (c in children) {
+            addView(c)
+        }
+    }
+
+    // ---- aurora backdrop ----
+
+    private inner class AuroraView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            paint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                intArrayOf(cBgTop, cBgMid, cBgBot),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, paint)
+            blob(canvas, w * 0.92f, h * 0.05f, w * 0.72f, cBlobA)
+            blob(canvas, w * 0.02f, h * 0.20f, w * 0.64f, cBlobB)
+            blob(canvas, w * 0.82f, h * 0.58f, w * 0.70f, cBlobC)
+            blob(canvas, w * 0.10f, h * 0.86f, w * 0.66f, cBlobD)
+            // gentle diagonal light streak
+            paint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(
+                    tint(Color.WHITE, if (night) 0.05f else 0.30f),
+                    Color.TRANSPARENT,
+                    tint(Color.WHITE, if (night) 0.02f else 0.14f)
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = null
+        }
+
+        private fun blob(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int) {
+            val a = if (night) 0.36f else 0.55f
+            paint.shader = RadialGradient(
+                cx, cy, r,
+                intArrayOf(tint(color, a), tint(color, a * 0.45f), tint(color, 0f)),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, r, paint)
+        }
+    }
+
     // ---- UI ----
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(14), dp(16), dp(14), dp(24))
+            setPadding(dp(14), dp(14), dp(14), dp(28))
         }
 
-        // Header
+        // Header: glossy app badge + title
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val badge = FrameLayout(this).apply {
+            background = gradientButtonBg(intArrayOf(cPrimary1, cPrimary2, cPrimary3), 18)
+            clipToOutline = true
+            elevation = dp(6).toFloat()
+            if (Build.VERSION.SDK_INT >= 28) {
+                outlineSpotShadowColor = tint(cPrimary2, 0.50f)
+                outlineAmbientShadowColor = tint(cPrimary2, 0.22f)
+            }
+        }
+        val badgeIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            setColorFilter(Color.WHITE)
+            contentDescription = null
+        }
+        badge.addView(badgeIcon, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER))
+        header.addView(badge, LinearLayout.LayoutParams(dp(54), dp(54)))
+        header.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        titleCol.addView(text("iTell Gateway", 24f, cAccent, bold = true))
+        titleCol.addView(text("iTell Gateway", 23f, cText, bold = true))
         titleCol.addView(text("این گوشی سیم‌کارت را از طریق بلوتوث به آیفون وصل می‌کند", 12.5f, cMuted))
         header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(header)
+        root.addView(header, lpMatch())
 
-        root.addView(spacer(12))
+        root.addView(spacer(14))
 
         // Status card
-        statusTitle = text("", 17f, cText, bold = true).apply {
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        statusTitle = text("", 15.5f, cText, bold = true).apply {
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         statusRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val statusCard = card(statusTitle, spacer(6), statusRows)
+        val statusCard = card(statusTitle, spacer(10), fieldBox(statusRows))
         root.addView(statusCard, lpMatch())
 
         root.addView(spacer(12))
 
         // Primary action: full-width start/stop
-        startBtn = button("شروع سرویس", cPrimaryFill, Color.WHITE, heightDp = 54, textSp = 16f) { onPrimaryAction() }
+        startBtn = primaryButton("شروع سرویس", heightDp = 54, textSp = 16f) { onPrimaryAction() }
         root.addView(startBtn, lpMatch())
         root.addView(spacer(8))
 
         // Secondary actions side by side
         val secondary = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        permBtn = button("دسترسی‌ها", cSoft, cText) { requestPermissions(requiredPermissions(), 100) }
-        batteryBtn = button("باتری", cSoft, cText) { requestBatteryExemption() }
+        permBtn = glassButton("دسترسی‌ها", heightDp = 48) { requestPermissions(requiredPermissions(), 100) }
+        batteryBtn = glassButton("باتری", heightDp = 48) { requestBatteryExemption() }
         secondary.addView(permBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         secondary.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
         secondary.addView(batteryBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -282,7 +477,7 @@ class MainActivity : Activity(), Gateway.Listener {
         root.addView(spacer(12))
 
         // Pairing card
-        qrToggle = button("پنهان کردن QR", cSoft, cText, heightDp = 44, textSp = 13f) {
+        qrToggle = glassButton("پنهان کردن QR", heightDp = 44, textSp = 13f) {
             qrVisible = !qrVisible
             qrView.visibility = if (qrVisible) View.VISIBLE else View.GONE
             qrToggle.text = if (qrVisible) "پنهان کردن QR" else "نمایش QR جفت‌سازی"
@@ -290,35 +485,36 @@ class MainActivity : Activity(), Gateway.Listener {
         qrView = ImageView(this).apply {
             adjustViewBounds = true
             scaleType = ImageView.ScaleType.FIT_CENTER
-            background = rounded(cCard, 16, cBorder, 1)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = rounded(col("#FFFFFF", "#F5F9FF"), 20, cGlassBorder, 1)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             contentDescription = "کد QR جفت‌سازی"
+            elevation = dp(3).toFloat()
         }
         qrView.setOnClickListener {
             qrToggle.performClick()
         }
-        copyBtn = button("کپی کد جفت‌سازی", cSoft, cText, heightDp = 44, textSp = 13f) { copyPairingCode() }
+        copyBtn = glassButton("کپی کد جفت‌سازی", heightDp = 44, textSp = 13f) { copyPairingCode() }
         codeView = text("", 10.5f, cMuted).apply {
             setTextIsSelectable(true)
-            background = rounded(cField, 10, cBorder, 1)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rounded(cField, 14, cBorder, 1)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
         }
         val pairingCard = card(
             text("جفت‌سازی با آیفون", 16f, cText, bold = true),
-            spacer(4),
+            spacer(6),
             text(
                 "۱) در اندروید: سرویس را شروع کنید و صفحه را باز نگه دارید.\n" +
                     "۲) در آیفون: برنامهٔ iTell را باز کنید و «اسکن QR» را بزنید؛ این QR را اسکن کنید.\n" +
                     "۳) وقتی اندروید بگوید «آیفون متصل است» جفت‌سازی کامل شده است.",
                 12.5f, cMuted
             ),
-            spacer(10),
+            spacer(12),
             qrToggle,
-            spacer(8),
+            spacer(10),
             qrView,
-            spacer(8),
+            spacer(10),
             copyBtn,
-            spacer(6),
+            spacer(8),
             codeView
         )
         root.addView(pairingCard, lpMatch())
@@ -328,7 +524,7 @@ class MainActivity : Activity(), Gateway.Listener {
         // Audio / ADB card
         val audioCard = card(
             text("صدای مکالمه و حالت‌ها", 16f, cText, bold = true),
-            spacer(4),
+            spacer(6),
             text(
                 "• با روت: صدای دوطرفهٔ مکالمه با کیفیت روی آیفون پخش می‌شود.\n" +
                     "• اشکال‌زدایی بی‌سیم (Wireless Debugging): در آیفون بخش «اشکال‌زدایی بی‌سیم» را باز کنید، " +
@@ -346,20 +542,23 @@ class MainActivity : Activity(), Gateway.Listener {
         logView = text("", 11f, cMuted).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
+            background = rounded(cField, 16, cBorder, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setLineSpacing(0f, 1.25f)
         }
-        copyLogBtn = button("کپی گزارش", cSoft, cText, heightDp = 44, textSp = 13f) { copyLogs() }
+        copyLogBtn = glassButton("کپی گزارش", heightDp = 44, textSp = 13f) { copyLogs() }
         val logCard = card(
             text("گزارش رویدادها", 16f, cText, bold = true),
-            spacer(6),
-            logView,
             spacer(8),
+            logView,
+            spacer(10),
             copyLogBtn
         )
         root.addView(logCard, lpMatch())
 
         val scroll = ScrollView(this).apply {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setBackgroundColor(cBg)
+            setBackgroundColor(Color.TRANSPARENT)
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             addView(root)
@@ -373,7 +572,17 @@ class MainActivity : Activity(), Gateway.Listener {
             insets
         }
         scroll.post { ViewCompat.requestApplyInsets(scroll) }
-        return scroll
+
+        val container = FrameLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(AuroraView(this@MainActivity), FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            addView(scroll, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+        }
+        return container
     }
 
     private fun spacer(hDp: Int): View = View(this).also {
@@ -389,12 +598,12 @@ class MainActivity : Activity(), Gateway.Listener {
         val dot = View(this).apply {
             background = rounded(color, 50)
         }
-        row.addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)))
+        row.addView(dot, LinearLayout.LayoutParams(dp(9), dp(9)))
         val gap = View(this)
         row.addView(gap, LinearLayout.LayoutParams(dp(8), 1))
-        row.addView(text(label, 13.5f, cMuted), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(text(label, 13f, cMuted), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(
-            text(value, 13.5f, color, bold = true),
+            text(value, 13f, color, bold = true),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         return row
@@ -520,7 +729,9 @@ class MainActivity : Activity(), Gateway.Listener {
         if (lastHeadlineColor != headlineColor) {
             lastHeadlineColor = headlineColor
             statusTitle.setTextColor(headlineColor)
-            statusTitle.background = rounded(tint(headlineColor, 0.14f), 12)
+            statusTitle.background = rounded(
+                tint(headlineColor, 0.14f), 14, tint(headlineColor, 0.35f), 1
+            )
         }
 
         // Status rows: rebuild only when the data changed (avoids flicker and keeps text selection).
@@ -610,7 +821,7 @@ class MainActivity : Activity(), Gateway.Listener {
         val startLabel = if (Gateway.running) "توقف سرویس" else "شروع سرویس"
         if (startBtn.text.toString() != startLabel) {
             startBtn.text = startLabel
-            startBtn.background = rippleButtonBg(if (Gateway.running) cDangerFill else cPrimaryFill, 14)
+            startBtn.background = primaryButtonBg(Gateway.running, 18)
         }
         val permLabel = if (granted) "دسترسی‌ها ✓" else "دسترسی‌ها"
         if (permBtn.text.toString() != permLabel) permBtn.text = permLabel
